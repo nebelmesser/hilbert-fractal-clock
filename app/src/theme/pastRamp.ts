@@ -2,6 +2,8 @@ import { BOUND_LUMA_SPLIT } from '../constants';
 import { clamp } from '../math';
 import type { MapLayout, ThemeColors, TimeUnit } from '../types';
 
+const parentSpans = new WeakMap<MapLayout, { minId: number; maxId: number }>();
+
 /**
  * First-level id span used by the violet→pink past ramp.
  * `pinkId` is the live block, or the last block when the whole range is elapsed.
@@ -33,13 +35,15 @@ export function resolveRamp(
   layout: MapLayout,
   curId: number | null,
 ): { ids: Int32Array | undefined; minId: number; maxId: number; pinkId: number } {
-  if (layout.ramp) {
-    const { minId, maxId, ids } = layout.ramp;
-    const pinkId = curId != null && curId >= minId ? curId : maxId;
-    return { ids, minId, maxId, pinkId };
+  const ids = layout.ramp?.ids ?? layout.levelIds[0];
+  let span = layout.ramp ?? parentSpans.get(layout);
+  if (!span) {
+    span = l1RampSpan(ids, layout.grid.cells, curId);
+    parentSpans.set(layout, span);
   }
-  const ids = layout.levelIds[0];
-  return { ids, ...l1RampSpan(ids, layout.grid.cells, curId) };
+  const { minId, maxId } = span;
+  const pinkId = curId != null && curId >= minId ? curId : maxId;
+  return { ids, minId, maxId, pinkId };
 }
 
 /** Parent L2 (inset) or the map's own second ladder unit. */

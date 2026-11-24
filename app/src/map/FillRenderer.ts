@@ -1,7 +1,7 @@
 import { cellFillPixel, innerCurId, pastColorAt, resolveInner, resolveRamp } from '../theme/pastRamp';
-import type { MapLayout, ThemeColors } from '../types';
+import type { CellBox, MapLayout, ThemeColors } from '../types';
 
-type FillBuf = { w: number; h: number; img: ImageData; buf: Uint32Array };
+type FillBuf = { w: number; h: number; img: ImageData; buf: Uint32Array; cellLayer?: CanvasRenderingContext2D };
 
 /** Paint past / future / live / surplus cells into the base ImageData layer. */
 export class FillRenderer {
@@ -19,11 +19,12 @@ export class FillRenderer {
     now: number,
     theme: ThemeColors,
     curId: number | null,
-  ): void {
+    changed?: { start: number; end: number },
+  ): CellBox | undefined {
     const { grid, g, cellStart } = layout;
     const rec = this.buffer(ctx, grid.w, grid.h);
     const buf = rec.buf;
-    buf.fill(theme.surplus);
+    if (!changed && grid.leftover) buf.fill(theme.surplus);
     const { ids, minId, maxId, pinkId } = resolveRamp(layout, curId);
     const inner = resolveInner(layout);
     const innerId = innerCurId(layout, now);
@@ -31,8 +32,15 @@ export class FillRenderer {
     const n = grid.cells;
     const dur = grid.cellDur;
     const colorAt = ids ? pastColorAt(theme, minId, maxId, pinkId, curId) : null;
-    for (let i = 0; i < n; i++) {
-      const p = g.xs[i] + g.ys[i] * grid.w;
+    let left = grid.w, top = grid.h, right = 0, bottom = 0;
+    const end = changed?.end ?? n;
+    for (let i = changed?.start ?? 0; i < end; i++) {
+      const x = g.xs[i], y = g.ys[i];
+      if (changed) {
+        left = Math.min(left, x); right = Math.max(right, x);
+        top = Math.min(top, y); bottom = Math.max(bottom, y);
+      }
+      const p = x + y * grid.w;
       const t0 = cellStart[i];
       const l1Id = ids ? ids[i] : 0;
       buf[p] = cellFillPixel(
@@ -40,7 +48,24 @@ export class FillRenderer {
         innerIds ? innerIds[i] : undefined, innerId, colorAt,
       );
     }
-    ctx.putImageData(rec.img, 0, 0);
+    // putImageData ignores transforms. Stage the cell colours only when a cell
+    // covers multiple output pixels, so the full-size parent keeps its direct write.
+    const scaled = grid.w !== ctx.canvas.width || grid.h !== ctx.canvas.height;
+    if (scaled && !rec.cellLayer) {
+      const cells = document.createElement('canvas');
+      cells.width = grid.w;
+      cells.height = grid.h;
+      rec.cellLayer = cells.getContext('2d', { alpha: false })!;
+    }
+    const target = scaled ? rec.cellLayer! : ctx;
+    const box = changed ? { x: left, y: top, w: right - left + 1, h: bottom - top + 1 } : undefined;
+    if (box) target.putImageData(rec.img, 0, 0, box.x, box.y, box.w, box.h);
+    else target.putImageData(rec.img, 0, 0);
+    if (scaled) {
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(target.canvas, 0, 0, ctx.canvas.width, ctx.canvas.height);
+    }
+    return box;
   }
 
   /** Reuse ImageData per canvas so speedup does not allocate a full grid every tick. */

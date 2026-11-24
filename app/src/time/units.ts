@@ -120,6 +120,20 @@ export const UNITS: TimeUnit[] = [
 /** Unit index at each cell midpoint, for boundary and label grouping. */
 export function fillUnitIds(unit: TimeUnit, cellDur: number, n: number, cellStart: Float64Array): Int32Array {
   const ids = new Int32Array(n);
-  for (let i = 0; i < n; i++) ids[i] = unit.index(cellStart[i] + cellDur * 0.5);
+  const half = cellDur * 0.5;
+  // Long runs of neighbouring cells share a calendar ID. Check the ends of
+  // each short run, falling back to individual midpoints across DST and boundaries.
+  const block = 256;
+  for (let i = 0; i < n; i += block) {
+    const end = Math.min(i + block, n);
+    const first = cellStart[i] + half;
+    const last = cellStart[end - 1] + half;
+    if (unit.typical >= MS_MIN && last - first <= MS_DAY && last < unit.end(first) &&
+        new Date(first).getTimezoneOffset() === new Date(last).getTimezoneOffset()) {
+      ids.fill(unit.index(first), i, end);
+    } else {
+      for (let j = i; j < end; j++) ids[j] = unit.index(cellStart[j] + half);
+    }
+  }
   return ids;
 }

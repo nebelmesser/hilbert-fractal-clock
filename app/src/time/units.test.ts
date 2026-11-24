@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { UNITS } from './units';
+import { fillUnitIds, UNITS } from './units';
 
 describe('UNITS ladder', () => {
   it('keeps start < end and a stable index inside each interval', () => {
@@ -10,6 +10,15 @@ describe('UNITS ladder', () => {
       expect(a).toBeLessThan(b);
       expect(u.index(a)).toBe(u.index(t));
       expect(u.index(b - 1)).toBe(u.index(t));
+    }
+  });
+
+  it('matches individual midpoints across calendar boundaries and gaps in a crop', () => {
+    const starts = Float64Array.from({ length: 3000 }, (_, i) =>
+      new Date(2026, 9, 25).getTime() + i * 15937 + (i > 600 ? 86400000 : 0));
+    for (const unit of UNITS) {
+      const expected = Int32Array.from(starts, t => unit.index(t + 15937 / 2));
+      expect(fillUnitIds(unit, 15937, starts.length, starts)).toEqual(expected);
     }
   });
 

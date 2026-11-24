@@ -15,7 +15,6 @@ export type GridSpec = {
   cells: number;
   cellDur: number;
   leftover: number;
-  score?: number;
 };
 
 export type TimeUnitId =
@@ -48,10 +47,6 @@ export type ZoomLevel = {
   maxArea: number;
   k: number;
   D: number;
-  mixed: boolean;
-  nowArea?: number;
-  nowW?: number;
-  nowH?: number;
 };
 
 export type InsetPlan = { k: number; D: number; W?: number; H?: number };

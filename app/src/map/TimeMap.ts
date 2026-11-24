@@ -1,5 +1,5 @@
 import {
-  CURRENT_UNIT_MAX_SHARE, DPR_MAX, HL_PAD_PX, LOOP_MAX_MS, MIN_CSS_PX, MS_MIN, ZOOM_MIN_AREA,
+  CURRENT_UNIT_MAX_SHARE, HL_PAD_PX, LABEL_LIVE_MS, MIN_CSS_PX, MS_MIN, ZOOM_MIN_AREA,
 } from '../constants';
 import type { HilbertCurve } from '../curve/HilbertCurve';
 import type { GridPlanner } from '../grid/GridPlanner';
@@ -10,7 +10,7 @@ import { innerCurId, l1RampSpan, rampCurId } from '../theme/pastRamp';
 import { fillUnitIds } from '../time/units';
 import type { Theme } from '../theme/Theme';
 import type {
-  CellBox, GridSpec, MapLayout, TimeRange, ZoomLock, ZoomWindow,
+  CellBox, GridSpec, MapLayout, ModeId, TimeRange, ZoomLock, ZoomWindow,
 } from '../types';
 import { boxContainsCell, higherBoundUnits, pickLabelLevelIndex, pickLevels, ZoomLadder } from '../zoom/ZoomLadder';
 import { paintDayClock } from './dayOverlay';
@@ -66,10 +66,11 @@ export class TimeMap {
   _tipIdx = -1;
   _cropKey = '';
   tileW = 0;
-  tileH = 0;
   cssW = 0;
   cssH = 0;
-  dpr = 1;
+  private paintPending = false;
+  private lastCellIndex = 0;
+  private pixelObserver?: ResizeObserver;
   hlPad = HL_PAD_PX;
 
   /** Stack base / bounds / labels / highlight canvases inside wrap. */
@@ -98,6 +99,7 @@ export class TimeMap {
 
   /** New [start,end) drops zoom; same range keeps the window. */
   setRange(start: number, end: number): void {
+    this.pixelObserver?.disconnect();
     this._clearHoverTip();
     if (this.start !== start || this.end !== end) {
       this.zoomRange = null;
@@ -115,42 +117,64 @@ export class TimeMap {
     this._labelPlaces = null;
   }
 
-  /** Parent map for [start, end). `preferExact` — leftover 0 when a tiling exists. */
-  rebuild(cssWidth: number, targetAspect: number, preferExact = false): void {
-    const duration = this.end - this.start;
-    if (!(duration > 0) || cssWidth < MIN_CSS_PX) return;
+  /** Build the primary map after the browser measures its final content box. */
+  rebuildForCanvas(cssW: number, cssH: number, mode: ModeId, onReady: () => void): void {
+    this.sizeLayers(cssW, cssH);
+    this.observeRaster((w, h) => {
+      const duration = this.end - this.start;
+      const grid = this.host.grids.pickGrid(duration, this.host.grids.parentBox(mode, w, h));
+      this.buildParent(grid, cssW, cssH);
+      this.sizeBuffers(w, h);
+      this.tick(this.host.clock.nowMs(), true);
+      onReady();
+    });
+  }
+
+  private observeRaster(paint: (w: number, h: number) => void): void {
+    this.pixelObserver?.disconnect();
+    this.paintPending = true;
+    const render = (entry?: ResizeObserverEntry) => {
+      const rect = entry?.contentRect ?? this.base.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const size = entry?.devicePixelContentBoxSize?.[0];
+      const dpr = window.devicePixelRatio || 1;
+      const w = size?.inlineSize ?? Math.round(rect.width * dpr);
+      const h = size?.blockSize ?? Math.round(rect.height * dpr);
+      if (!w || !h) return;
+      if (!this.paintPending && this.base.width === w && this.base.height === h) return;
+      this.paintPending = false;
+      paint(w, h);
+    };
+    if (typeof ResizeObserver !== 'undefined' && typeof ResizeObserverEntry !== 'undefined' &&
+        'devicePixelContentBoxSize' in ResizeObserverEntry.prototype) {
+      this.pixelObserver = new ResizeObserver(([entry]) => render(entry));
+      this.pixelObserver.observe(this.base, { box: 'device-pixel-content-box' });
+    } else {
+      render();
+    }
+  }
+
+  private buildParent(grid: GridSpec, cssWidth: number, cssHeight: number): void {
     this.zoomBox = null;
-    const grid = this.host.grids.pickGrid(duration, targetAspect, cssWidth, undefined, preferExact);
     const g = this.host.curves.get(grid.w, grid.h);
     const cellStart = new Float64Array(grid.cells);
     for (let i = 0; i < grid.cells; i++) cellStart[i] = this.start + i * grid.cellDur;
     const levels = pickLevels(this.start, this.end, grid.cellDur);
     const levelIds = levels.map((u) => fillUnitIds(u, grid.cellDur, grid.cells, cellStart));
     const labelLevel = pickLabelLevelIndex(levels, this.start, this.end);
-    this.layout = { grid, g, levels, levelIds, labelLevel, cssWidth, cellStart };
+    this.layout = { grid, g, levels, levelIds, labelLevel, cssWidth, cssHeight, cellStart };
     this._cropKey = '';
-    delete this.layout.cssHeight;
-    this.tileW = cssWidth;
-    this.tileH = 0;
-    this._layoutCanvases();
-    this._renderBounds();
     this._lastKey = '';
     this._lastLabelKey = '';
     this._liveLabel = null;
     this._echoLive = null;
     this._labelPlaces = null;
-    this.tick(this.host.clock.nowMs(), true);
-    if (this.captionEl) {
-      this.captionEl.textContent =
-        formatRange(this.start, this.end) + ' · ' +
-        grid.w + '×' + grid.h + ' @ ' + formatDur(grid.cellDur) +
-        (grid.leftover ? ' · +' + grid.leftover : '');
-    }
   }
 
   /** Inset: each parent cell → k×k in place so fill matches the yellow box. */
-  rebuildZoom(cssWidth: number, parentLayout: MapLayout, win: ZoomWindow): void {
-    if (!parentLayout || !win || !win.box || cssWidth < MIN_CSS_PX) return;
+  rebuildZoom(tile: { w: number; h: number }, parentLayout: MapLayout, win: ZoomWindow): void {
+    const { w: cssWidth, h: cssHeight } = this.host.grids.letterboxIn(win.box.w / win.box.h, tile.w, tile.h);
+    if (cssWidth < MIN_CSS_PX) return;
     this.start = win.start;
     this.end = win.end;
     const parent = parentLayout.grid;
@@ -206,25 +230,17 @@ export class TimeMap {
     const inner = parentInner
       ? { unit: parentInner, ids: fillUnitIds(parentInner, cellDur, grid.cells, cellStart) }
       : undefined;
-    this.layout = { grid, g, levels, levelIds, labelLevel, cssWidth, cellStart, inherit, ramp, echo, inner };
-    const keepW = this.tileW;
-    const keepH = this.tileH;
-    this.tileW = keepW > 0 ? keepW : cssWidth;
-    this.tileH = keepH > 0 ? keepH : 0;
-    this._layoutCanvases();
-    this._renderBounds();
+    this.layout = { grid, g, levels, levelIds, labelLevel, cssWidth, cssHeight, cellStart, inherit, ramp, echo, inner };
     this._lastKey = '';
     this._lastLabelKey = '';
     this._liveLabel = null;
     this._echoLive = null;
     this._labelPlaces = null;
-    this.tick(this.host.clock.nowMs(), true);
-    if (this.captionEl) {
-      this.captionEl.textContent =
-        formatRange(this.start, this.end) + ' · ' +
-        grid.w + '×' + grid.h + ' @ ' + formatDur(grid.cellDur) +
-        (grid.leftover ? ' · +' + grid.leftover : '');
-    }
+    this.sizeLayers(cssWidth, cssHeight, tile.w, tile.h);
+    this.observeRaster((w, h) => {
+      this.sizeBuffers(w, h);
+      this.tick(this.host.clock.nowMs(), true);
+    });
   }
 
   /** Yellow box → inset window; packed range when the crop is a contiguous curve slice. */
@@ -247,9 +263,9 @@ export class TimeMap {
         if (idx[i] !== idx[0] + i) { packed = false; break; }
       }
     }
-    const plan = this.host.grids.insetPlanForBox(grid, box, this.tileW || this.cssW);
-    const kUse = (k >= 1) ? k : (plan ? plan.k : 0);
-    if (!(kUse >= 1)) return null;
+    const plan = this.host.zoom.planForBox(grid, box, this.tileW || this.cssW);
+    if (!plan) return null;
+    const kUse = k >= 1 ? Math.min(k, plan.k) : plan.k;
     const i0 = idx[0];
     const i1 = packed ? idx[0] + idx.length : idx[idx.length - 1] + 1;
     const win: ZoomWindow = {
@@ -258,7 +274,7 @@ export class TimeMap {
       end: cellStart[idx[idx.length - 1]] + grid.cellDur,
       box, k: kUse, depth: depth || (this._zoomLock && this._zoomLock.depth) || 0,
       area: box.w * box.h,
-      D: plan ? plan.D : grid.cellDur / (kUse * kUse),
+      D: grid.cellDur / (kUse * kUse),
       px: 0, err: 0, flip: false,
     };
     if (!packed) win.idx = idx;
@@ -339,7 +355,9 @@ export class TimeMap {
     const lock = this._zoomLock;
     const { grid } = this.layout;
     const cssW = this.tileW || this.cssW;
-    const levels = this.host.zoom.levels(grid, cssW, this.start, this.end);
+    const now = this.host.clock.nowMs();
+    const nowIdx = clamp(Math.floor((now - this.start) / grid.cellDur), 0, grid.cells - 1);
+    const levels = this.host.zoom.ladderLevels(grid, cssW, this.start, this.end, nowIdx);
     let L = this.host.zoom.pickLevel(levels, this.host.currentZoomArea());
     if (lock && lock.depth >= 1) {
       for (let i = 0; i < levels.length; i++) {
@@ -373,109 +391,85 @@ export class TimeMap {
     return this.winFromBox(this.zoomBox, lock.k, lock.depth);
   }
 
-  /** Size four layers; hl is padded for the outside yellow frame. */
-  _layoutCanvases(): void {
-    if (!this.layout) return;
-    const { grid, cssWidth } = this.layout;
-    const cssHeight = this.layout.cssHeight != null
-      ? Math.max(1, Math.round(this.layout.cssHeight))
-      : Math.max(1, Math.round(cssWidth * grid.h / grid.w));
+  /** Centre the canvases inside the fitted tile, leaving room for the outside frame. */
+  private sizeLayers(cssWidth: number, cssHeight: number, frameW = cssWidth, frameH = cssHeight): void {
     this.cssW = cssWidth;
     this.cssH = cssHeight;
-    if (!(this.tileW > 0)) this.tileW = cssWidth;
-    if (!(this.tileH > 0)) this.tileH = cssHeight;
-    const frameW = this.tileW;
-    const frameH = this.tileH;
+    this.tileW = frameW;
     const ox = Math.round((frameW - cssWidth) / 2);
     const oy = Math.round((frameH - cssHeight) / 2);
     this.wrap.style.width = frameW + 'px';
     this.wrap.style.height = frameH + 'px';
-    this.base.width = grid.w;
-    this.base.height = grid.h;
-    this.base.style.width = cssWidth + 'px';
-    this.base.style.height = cssHeight + 'px';
-    this.base.style.left = ox + 'px';
-    this.base.style.top = oy + 'px';
-    const dpr = Math.min(DPR_MAX, window.devicePixelRatio || 1);
-    this.dpr = dpr;
-    this.hlPad = HL_PAD_PX;
-    for (const c of [this.bounds, this.labels]) {
-      c.width = Math.round(cssWidth * dpr);
-      c.height = Math.round(cssHeight * dpr);
+    for (const c of [this.base, this.bounds, this.labels]) {
       c.style.width = cssWidth + 'px';
       c.style.height = cssHeight + 'px';
       c.style.left = ox + 'px';
       c.style.top = oy + 'px';
     }
+  }
+
+  private sizeBuffers(w: number, h: number): void {
     const pad = this.hlPad;
-    this.hl.width = Math.round((cssWidth + pad * 2) * dpr);
-    this.hl.height = Math.round((cssHeight + pad * 2) * dpr);
-    this.hl.style.width = (cssWidth + pad * 2) + 'px';
-    this.hl.style.height = (cssHeight + pad * 2) + 'px';
-    this.hl.style.left = (ox - pad) + 'px';
-    this.hl.style.top = (oy - pad) + 'px';
-    this.ctxBounds.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.ctxLabels.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.ctxHl.setTransform(dpr, 0, 0, dpr, pad * dpr, pad * dpr);
-  }
-
-  /** Letterbox height from the grid aspect. */
-  setDisplayWidth(cssWidth: number): void {
-    if (!this.layout || !(cssWidth > MIN_CSS_PX)) return;
-    cssWidth = Math.max(MIN_CSS_PX, Math.round(cssWidth));
-    const h = Math.max(MIN_CSS_PX, Math.round(cssWidth * this.layout.grid.h / this.layout.grid.w));
-    this.setDisplaySize(cssWidth, h);
-  }
-
-  /** Fit slot is tileW×tileH; canvas letterboxes to the grid — never stretch. */
-  setDisplaySize(tileW: number, tileH: number): void {
-    if (!this.layout || !(tileW > MIN_CSS_PX) || !(tileH > MIN_CSS_PX)) return;
-    tileW = Math.max(MIN_CSS_PX, Math.round(tileW));
-    tileH = Math.max(MIN_CSS_PX, Math.round(tileH));
-    const box = this.host.grids.letterboxIn(this.layout.grid.w / this.layout.grid.h, tileW, tileH);
-    const cssWidth = box.w;
-    const cssHeight = box.h;
-    if (this.tileW === tileW && this.tileH === tileH &&
-        this.cssW === cssWidth && this.cssH === cssHeight &&
-        this.layout.cssWidth === cssWidth && this.layout.cssHeight === cssHeight) return;
-    this.tileW = tileW;
-    this.tileH = tileH;
-    this.layout.cssWidth = cssWidth;
-    this.layout.cssHeight = cssHeight;
-    this._layoutCanvases();
-    this._renderBounds();
-    this._lastKey = '';
-    this._lastLabelKey = '';
-    this.tick(this.host.clock.nowMs(), true);
+    const sx = w / this.cssW, sy = h / this.cssH;
+    for (const c of [this.base, this.bounds, this.labels]) {
+      if (c.width !== w) c.width = w;
+      if (c.height !== h) c.height = h;
+    }
+    // Place the highlight's map origin on the same raster pixel as the other layers.
+    const padX = Math.round(pad * sx), padY = Math.round(pad * sy);
+    this.hl.width = w + 2 * padX;
+    this.hl.height = h + 2 * padY;
+    this.hl.style.width = this.hl.width / sx + 'px';
+    this.hl.style.height = this.hl.height / sy + 'px';
+    this.hl.style.left = parseFloat(this.base.style.left) - padX / sx + 'px';
+    this.hl.style.top = parseFloat(this.base.style.top) - padY / sy + 'px';
+    this.ctxLabels.setTransform(sx, 0, 0, sy, 0, 0);
+    this.ctxHl.setTransform(sx, 0, 0, sy, padX, padY);
+    if (this.captionEl && this.layout) {
+      const { grid } = this.layout;
+      const resolution = w === grid.w && h === grid.h ? '' : w + '×' + h + ' px · ';
+      this.captionEl.textContent =
+        formatRange(this.start, this.end) + ' · ' + resolution +
+        grid.w + '×' + grid.h + ' @ ' + formatDur(grid.cellDur) +
+        (grid.leftover ? ' · +' + grid.leftover : '');
+    }
   }
 
   /** Fill along the curve up to now; tint the current coarsest unit; redraw labels. */
   tick(now: number, force = false): void {
-    if (!this.layout) return;
+    if (!this.layout || this.paintPending) return;
     const { grid, levels, labelLevel } = this.layout;
-    const paintMs = Math.max(1, Math.min(LOOP_MAX_MS, grid.cellDur));
-    const nowKey = Math.floor(now / paintMs);
+    const nowKey = Math.floor((now - this.start) / grid.cellDur);
     const localCurId = levels[0] && now >= this.start && now < this.end
       ? levels[0].index(now) : null;
     const curId = rampCurId(this.layout, now, this.start, this.end);
     const nestId = innerCurId(this.layout, now);
     const unitKey = localCurId + ':' + nestId;
+    const overlayMin = this.host.clock.overlay && levels[0]?.id === 'hour'
+      ? Math.floor(now / MS_MIN) : null;
     const key = nowKey + ':' + curId + ':' + unitKey;
-    if (!force && key === this._lastKey) return;
+    if (!force && key === this._lastKey && overlayMin === this._lastOverlayMin) return;
     const unitChanged = !this._lastKey.endsWith(':' + unitKey);
+    // For a continuous parent only the cells crossed by the clock change
+    // between unit boundaries. Include neighbours for fractional timestamps.
+    const sameColors = this._lastKey.endsWith(':' + curId + ':' + unitKey);
+    const changed = !force && sameColors && !this.layout.inherit && nowKey >= 0 && nowKey < grid.cells
+      ? { start: Math.max(0, Math.min(this.lastCellIndex, nowKey) - 1),
+          end: Math.min(grid.cells, Math.max(this.lastCellIndex, nowKey) + 2) }
+      : undefined;
+    this.lastCellIndex = nowKey;
     this._lastKey = key;
-    this.host.fill.paint(this.ctxBase, this.layout, now, this.host.theme.colors, curId);
-    this._renderBounds(now, curId);
+    const dirty = this.host.fill.paint(this.ctxBase, this.layout, now, this.host.theme.colors, curId, changed);
+    this.host.bounds.paint(this.ctxBounds, this.layout, this.host.theme.colors, now, curId, dirty);
     const labelUnit = levels[labelLevel || 0];
     const z = this.zoomBox;
     const zkey = z ? z.x + ',' + z.y + ',' + z.w + 'x' + z.h : '';
-    const labelKey = curId + ':' + unitKey + ':' + (labelUnit ? labelUnit.index(now) : '') + ':' + zkey;
-    if (force || !this.host.clock.timeLapse || labelKey !== this._lastLabelKey) {
+    const liveSlot = this.host.clock.timeLapse ? 0 : Math.floor(now / LABEL_LIVE_MS);
+    const labelKey = curId + ':' + unitKey + ':' + (labelUnit ? labelUnit.index(now) : '') + ':' + zkey + ':' + liveSlot;
+    if (force || labelKey !== this._lastLabelKey) {
       this._renderLabels(now);
       this._lastLabelKey = labelKey;
     }
-    const overlayMin = this.host.clock.overlay && levels[0]?.id === 'hour'
-      ? Math.floor(now / MS_MIN) : null;
     if (force || unitChanged || overlayMin !== this._lastOverlayMin) {
       this._lastOverlayMin = overlayMin;
       this._renderOverlay(now, localCurId);
@@ -509,23 +503,12 @@ export class TimeMap {
     this.zoomBox = box;
     this.zoomRange = range || null;
     if (!box && !this.zoomRange) this._zoomLock = null;
-    if (!this.layout) return;
+    if (!this.layout || this.paintPending || !boxChanged) return;
     const now = this.host.clock.nowMs();
     const curId = this.layout.levels[0] && now >= this.start && now < this.end
       ? this.layout.levels[0].index(now) : null;
     this._renderOverlay(now, curId);
-    if (boxChanged) this._renderLabels(now);
-  }
-
-  /** Stroke unit edges on the bounds layer; L2/L3 follow the past ramp. */
-  private _renderBounds(now?: number, curId?: number | null): void {
-    if (!this.layout) return;
-    const t = now ?? this.host.clock.nowMs();
-    let id = curId;
-    if (id === undefined) {
-      id = rampCurId(this.layout, t, this.start, this.end);
-    }
-    this.host.bounds.paint(this.ctxBounds, this.layout, this.cssW, this.cssH, this.host.theme.colors, t, id);
+    this._renderLabels(now);
   }
 
   /** Timelapse: still retint live/past; places stay on the full region. */

@@ -21,13 +21,14 @@ a scattered set of pixels.
 
 `D` / `M` / `Y` are the current day, month and year and follow the wall clock
 (they roll over at midnight). `Unix` is 0 … 2038-01-19, the signed 32-bit epoch,
-which is exactly 2³¹ seconds and therefore lands on a clean square grid.
+which spans exactly 2³¹ seconds. Its overview is a square sized to the shorter
+side of the available panel.
 `Range` opens two date inputs for a custom interval; when a custom range ends,
 it advances to the next window of the same length.
 
-The grid (`w × h` and the duration of one cell) is picked per range by a scoring
-pass that balances the aspect ratio of the available space, the number of cells,
-leftover cells, and whether a parent cell can still be refined down to ≤ 1 s.
+Each pixel of the primary canvas represents one time step. For every preset,
+the duration of a step is the selected interval divided by the number of
+canvas pixels. Resizing the panel or changing the display scale adjusts the step.
 
 ## Zoom
 

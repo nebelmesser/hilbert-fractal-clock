@@ -1,6 +1,6 @@
 import {
-  ARB_DEBOUNCE_MS, ASPECT_MAX, ASPECT_MIN, AVAIL_H_MIN, CAPTION_FALLBACK,
-  INSET_MAX_D, LOOP_MAX_MS, LOOP_MIN_MS, MIN_CSS_PX, MS_MIN, ORIENT_RELAYOUT_MS,
+  ARB_DEBOUNCE_MS, ASPECT_MAX, ASPECT_MIN, AVAIL_H_MIN,
+  INSET_MAX_D, LOOP_MAX_MS, LOOP_MIN_MS, MS_MIN, ORIENT_RELAYOUT_MS,
   PROBE_ROW_CAP, PINCH_SCALE_EPS, RESIZE_DEBOUNCE_MS, RESIZE_EPS, STAGE_GUTTER, STAGE_MIN_W,
   TILE_MIN, WIDE_STAGE_RATIO, ZOOM_HIDDEN, ZOOM_KEEP_AREA_HI, ZOOM_KEEP_AREA_LO, ZOOM_MIN_AREA,
   ZOOM_IDS,
@@ -25,7 +25,7 @@ import {
 import { ChromeController } from '../ui/ChromeController';
 import { drawAllConnectors } from '../ui/connectors';
 import { PresetBar } from '../ui/PresetBar';
-import type { GridSpec, ModeId, TimeRange, ZoomWindow } from '../types';
+import type { FitPack, GridSpec, ModeId, TimeRange, ZoomWindow } from '../types';
 import { ZoomLadder } from '../zoom/ZoomLadder';
 
 /**
@@ -57,10 +57,12 @@ export class ClockApp {
   private zoomFollowStored = true;
   private lastZoomKey = '';
   private lastNavStamp = '';
+  private insetTile: { w: number; h: number } | null = null;
   private lastLayoutWidth = 0;
   private lastLayoutHeight = 0;
   private lastVisibleHeight = 0;
   private resizeTimer = 0;
+  private tickTimer = 0;
   private arbTimer = 0;
   private pendingResetZoom = false;
 
@@ -70,14 +72,21 @@ export class ClockApp {
   constructor() {
     this.clock = new ClockTime(location.search);
     this.store = new FrameStore(browserStorage());
-    this.zoomLadder = new ZoomLadder(curves, grids);
     this.stage = document.getElementById('stage')!;
     this.stackEl = document.getElementById('map-stack')!;
     this.connectors = document.getElementById('connectors') as unknown as SVGSVGElement;
     this.arbitraryRow = document.getElementById('arbitrary')!;
     this.arbFrom = document.getElementById('arb-from') as HTMLInputElement;
     this.arbTo = document.getElementById('arb-to') as HTMLInputElement;
-    this.layout = new FitLayout(this.stage, this.stackEl);
+    this.layout = new FitLayout(this.stage);
+    this.zoomLadder = new ZoomLadder(curves, grids, (grid, crop) => {
+      if (this.insetTile) return grids.letterboxIn(crop.w / crop.h, this.insetTile.w, this.insetTile.h).w;
+      const box = this.layout.availBox();
+      const cap = this.layout.captionExtra(this.slots[0], this.chrome.hidden);
+      const insetCap = this.slots[1] ? this.layout.captionExtra(this.slots[1], this.chrome.hidden) : cap;
+      const pack = this.layout.packAspects(box.w, box.h, [grid.w / grid.h, crop.w / crop.h], [cap, insetCap]);
+      return pack.widths[1];
+    });
     this.presets = new PresetBar(
       document.getElementById('presets')!,
       (id) => this.setMode(id),
@@ -140,9 +149,10 @@ export class ClockApp {
   /** Stored duration is for the old grid — forget it after a real window resize. */
   private forgetZoomOnResize(): void {
     this.zoomFollowStored = false;
-    for (let i = 0; i < ZOOM_IDS.length; i++) {
-      this.zoomSizeByMode[ZOOM_IDS[i]] = 0;
-      this.zoomMsByMode[ZOOM_IDS[i]] = 0;
+    for (const mode of ZOOM_IDS) {
+      if (this.zoomSizeByMode[mode] === ZOOM_HIDDEN) continue;
+      this.zoomSizeByMode[mode] = 0;
+      this.zoomMsByMode[mode] = 0;
     }
     const main = this.slots[0] && this.slots[0].map;
     if (main) main._zoomLock = null;
@@ -187,17 +197,6 @@ export class ClockApp {
     if (i <= 1) requestAnimationFrame(() => this.redrawConnectors());
   }
 
-  /**
-   * Second panel is off: user dismissed it, or this range defaults to one panel
-   * (Today / parent already ≤1s). Other presets keep the inset until −.
-   */
-  private insetIsOff(main: TimeMap | undefined): boolean {
-    const area = this.currentZoomArea();
-    if (area === ZOOM_HIDDEN) return true;
-    if (area > 0) return false;
-    return this.mode === 'today' || !!(main && main.layout && main.layout.grid.cellDur <= INSET_MAX_D);
-  }
-
   /** True while the second tile is visible. */
   private insetSlotOn(): boolean {
     return !!(this.slots[1] && this.slots[1].block.style.display !== 'none');
@@ -207,7 +206,7 @@ export class ClockApp {
   private zoomChainKey(now: number): string {
     const main = this.slots[0] && this.slots[0].map;
     if (!main || !main.layout) return '';
-    if (this.insetIsOff(main)) return 'none';
+    if (!this.insetTile) return 'none';
     if (!main.zoomRange) return this.listZoomLadder(now).uniq.length ? 'need' : 'none';
     if (!main.zoomContainsNow(now)) {
       const dur = main.layout.grid.cellDur;
@@ -268,18 +267,30 @@ export class ClockApp {
     this.relayout();
   }
 
-  /** One panel: grid follows the page — portrait phone → tall grid. Prefer an exact tiling. */
-  private rebuildNatural(main: TimeMap): void {
-    const metrics = this.layout.layoutMetrics(this.slots, this.chrome.hidden);
-    const box = this.layout.availBox();
-    const cap = this.slots[0] ? this.layout.captionExtra(this.slots[0], this.chrome.hidden) : CAPTION_FALLBACK;
-    const slotW = Math.max(TILE_MIN, box.w);
-    const slotH = Math.max(TILE_MIN, metrics.availH, box.h - cap);
-    main.rebuild(slotW, this.layout.slotAspect(slotW, slotH), true);
-    if (slotW > MIN_CSS_PX && slotH > MIN_CSS_PX) main.setDisplaySize(slotW, slotH);
+  /** Choose space for a zoom leaf using dimensions only, before building either curve. */
+  private zoomPack(main: TimeMap, w: number, h: number, cap: number, now: number, area = this.currentZoomArea()): FitPack | null {
+    const duration = main.end - main.start;
+    const dpr = grids.pixelRatio;
+    const box = grids.parentBox(this.mode, w, h - cap);
+    const fullCells = Math.round(box.w * dpr) * Math.round(box.h * dpr);
+    if (area === ZOOM_HIDDEN || now < main.start || now >= main.end ||
+        (area === 0 && duration / fullCells <= INSET_MAX_D)) return null;
+
+    const wide = !this.layout.pageIsPortrait() && w >= h * WIDE_STAGE_RATIO;
+    const probeW = wide ? Math.max(STAGE_MIN_W, Math.floor((w - this.layout.rowStackGap()) / 2)) : w;
+    const probeH = Math.max(AVAIL_H_MIN, wide ? h - STAGE_GUTTER : Math.floor((h - PROBE_ROW_CAP) / 2));
+    const probe = grids.parentBox(this.mode, probeW, probeH);
+    const aspect = clamp(probe.w / probe.h, ASPECT_MIN, ASPECT_MAX);
+    const grid = grids.pickGrid(duration, { w: Math.round(probe.w * dpr), h: Math.round(probe.w * dpr / aspect) });
+    const nowIdx = clamp(Math.floor((now - main.start) / grid.cellDur), 0, grid.cells - 1);
+    const levels = this.zoomLadder.ladderLevels(grid, probe.w, main.start, main.end, nowIdx);
+    const level = this.zoomLadder.pickLevel(levels, this.zoomWantArea(grid));
+    if (!level) return null;
+    const insetCap = this.slots[1] ? this.layout.captionExtra(this.slots[1], this.chrome.hidden) : cap;
+    return this.layout.packAspects(w, h, [aspect, level.w / level.h], [cap, insetCap]);
   }
 
-  /** Pick range → rebuild parent → optional inset → Fit pack → shrink if overflow. */
+  /** Fit the panels before measuring the parent canvas, independent of the selected period. */
   relayout(): void {
     this.layout.applyLayoutClass();
     const now = this.clock.nowMs();
@@ -287,85 +298,54 @@ export class ClockApp {
     this.lastLayoutWidth = this.layout.stageWidth();
     this.lastLayoutHeight = this.layoutViewportHeight();
     this.lastVisibleHeight = this.visibleHeight();
-    const main = this.ensureSlot(0).map;
+    grids.pixelRatio = window.devicePixelRatio || 1;
+    const slot = this.ensureSlot(0);
+    const main = slot.map;
     main.setRange(range.start, range.end);
     this.lastZoomKey = '';
-    this.stackEl.classList.remove('fit-row', 'fit-col');
-    this.stackEl.style.setProperty('--stack-row-gap', '0px');
-
-    const onePanel = this.mode === 'today' || this.currentZoomArea() === ZOOM_HIDDEN;
-    if (onePanel) {
-      this.rebuildNatural(main);
-      this.updateZoom(now, true);
+    this.insetTile = null;
+    const { w, h } = this.layout.availBox();
+    const cap = this.layout.captionExtra(slot, this.chrome.hidden);
+    const pack = this.zoomPack(main, w, h, cap, now);
+    this.stackEl.classList.toggle('fit-row', pack?.dir === 'row');
+    this.stackEl.classList.toggle('fit-col', pack?.dir === 'col');
+    this.stackEl.style.setProperty('--stack-row-gap', (pack?.dir === 'row' ? this.layout.rowStackGap(pack.widths) : 0) + 'px');
+    if (pack) {
+      this.insetTile = { w: pack.widths[1], h: pack.heights[1] };
+      this.layout.applySlotBox(slot, pack.widths[0], pack.heights[0], this.chrome.hidden);
+      main.rebuildForCanvas(pack.widths[0], pack.heights[0], this.mode, () => {
+        this.updateZoom(this.clock.nowMs(), true);
+        this.scheduleTick(0);
+      });
     } else {
-      const box = this.layout.availBox();
-      const wide = !this.layout.pageIsPortrait() && box.w >= box.h * WIDE_STAGE_RATIO;
-      const rowGap = wide ? this.layout.rowStackGap() : 0;
-      const probeW = wide ? Math.max(STAGE_MIN_W, Math.floor((box.w - rowGap) / 2)) : Math.max(STAGE_MIN_W, box.w);
-      const probeH = wide ? Math.max(AVAIL_H_MIN, box.h - STAGE_GUTTER) : Math.max(AVAIL_H_MIN, Math.floor((box.h - PROBE_ROW_CAP) / 2));
-      main.rebuild(probeW, clamp(probeW / probeH, ASPECT_MIN, ASPECT_MAX));
-      this.updateZoom(now, true, probeW);
+      this.showSingle(main);
     }
+  }
 
-    if (this.layout.fitSlots(this.slots).length < 2) {
-      if (!onePanel) {
-        this.rebuildNatural(main);
-        this.updateZoom(now, true);
-      }
-      this.clearSlotBoxes();
-      this.layout.enforceFitInStage(this.slots, this.chrome.hidden, () => this.redrawConnectors());
+  private showSingle(main: TimeMap): void {
+    this.insetTile = null;
+    this.stackEl.classList.remove('fit-row', 'fit-col');
+    this.hideSlotsFrom(1);
+    const slot = this.slots[0];
+    slot.block.style.width = '';
+    slot.block.style.height = '';
+    main.setZoomHighlight(null);
+    this.lastZoomKey = 'none';
+    const box = this.layout.availBox();
+    const w = Math.max(TILE_MIN, Math.floor(box.w));
+    const h = Math.max(TILE_MIN, Math.floor(box.h - this.layout.captionExtra(slot, this.chrome.hidden)));
+    const fit = grids.parentBox(this.mode, w, h);
+    main.rebuildForCanvas(fit.w, fit.h, this.mode, () => {
       this.syncZoomButtons();
-      return;
-    }
-
-    for (let i = 0; i < 3; i++) {
-      const pack = this.layout.packFit(this.layout.availBox().w, this.layout.availBox().h, this.slots, this.chrome.hidden);
-      if (!pack.widths.length) break;
-      const same =
-        (pack.dir === 'row' ? this.stackEl.classList.contains('fit-row') : this.stackEl.classList.contains('fit-col')) &&
-        this.layout.visWidthClose(pack, this.slots);
-      this.applyFitPack(pack, now, !same);
-      if (same) break;
-    }
-    this.layout.enforceFitInStage(this.slots, this.chrome.hidden, () => this.redrawConnectors());
-    this.layout.enforceRowGap(this.slots, this.chrome.hidden, () => this.redrawConnectors());
-    this.syncZoomButtons();
+      this.scheduleTick(0);
+    });
   }
 
-  /** One-panel: let the map size itself, do not lock Fit tiles. */
-  private clearSlotBoxes(): void {
-    for (let i = 0; i < this.slots.length; i++) {
-      this.slots[i].block.style.width = '';
-      this.slots[i].block.style.height = '';
-    }
-  }
-
-  /** Size each tile to its grid; optionally rebuild the parent. */
-  private applyFitPack(pack: { dir: 'row' | 'col'; widths: number[]; heights: number[] }, now: number, rebuildGrids: boolean): void {
-    this.stackEl.classList.toggle('fit-row', pack.dir === 'row');
-    this.stackEl.classList.toggle('fit-col', pack.dir !== 'row');
-    const vis = this.layout.fitSlots(this.slots);
-    this.stackEl.style.setProperty('--stack-row-gap', pack.dir === 'row' && vis.length > 1 ? this.layout.rowStackGap() + 'px' : '0px');
-    if (rebuildGrids && vis[0]) {
-      const w0 = Math.max(TILE_MIN, Math.round(pack.widths[0]));
-      const h0 = Math.max(TILE_MIN, Math.round(pack.heights[0]));
-      vis[0].map.rebuild(w0, clamp(w0 / h0, ASPECT_MIN, ASPECT_MAX));
-      const insetW = pack.widths.length > 1 ? pack.widths[1] : w0;
-      this.updateZoom(now, true, insetW);
-    }
-    const vis2 = this.layout.fitSlots(this.slots);
-    for (let i = 0; i < vis2.length; i++) {
-      const w = Math.max(TILE_MIN, Math.round(pack.widths[i] != null ? pack.widths[i] : pack.widths[0]));
-      const h = Math.max(TILE_MIN, Math.round(pack.heights[i] != null ? pack.heights[i] : pack.heights[0]));
-      this.layout.applySlotBox(vis2[i], w, h, this.chrome.hidden);
-    }
-  }
-
-  /** One inset; dismissed (or Today / ≤1s parent) stays one panel until +. */
-  private updateZoom(now: number, force = false, insetCssWidth?: number, forcedWin?: ZoomWindow | null): void {
+  /** Refine the current leaf inside the space reserved for the inset. */
+  private updateZoom(now: number, force = false): void {
     const main = this.slots[0] && this.slots[0].map;
     if (!main || !main.layout) return;
-    if (!forcedWin && this.insetIsOff(main)) {
+    if (!this.insetTile) {
       main.setZoomHighlight(null);
       this.hideSlotsFrom(1);
       this.lastZoomKey = 'none';
@@ -374,8 +354,8 @@ export class ClockApp {
       return;
     }
     const minute = Math.floor(now / MS_MIN);
-    let win = forcedWin || null;
-    if (!win && !force && main._zoomLock && main.zoomContainsNow(now)) {
+    let win: ZoomWindow | null = null;
+    if (!force && main._zoomLock && main.zoomContainsNow(now)) {
       win = main.lockedZoomWin();
     }
     if (!win && !force && main._zoomLock) win = main.slideZoomWindow(now);
@@ -400,36 +380,22 @@ export class ClockApp {
       this.persistZoomLevel(main.layout.grid, main._zoomLock.maxArea, wantMs);
     }
     if (!win) {
-      main.setZoomHighlight(null);
-      this.hideSlotsFrom(1);
-      this.lastZoomKey = 'none';
-      requestAnimationFrame(() => this.redrawConnectors());
-      this.syncZoomButtons();
+      this.showSingle(main);
       return;
     }
-    const cssW = Math.max(TILE_MIN, Math.round(insetCssWidth || main.cssW));
-    const layoutKey = (win.depth || 0) + ':' + win.box.x + ',' + win.box.y + ':' + win.box.w + 'x' + win.box.h + 'k' + win.k + '@' + cssW;
+    const tile = this.insetTile;
+    const layoutKey = (win.depth || 0) + ':' + win.box.x + ',' + win.box.y + ':' + win.box.w + 'x' + win.box.h + 'k' + win.k + '@' + tile.w + 'x' + tile.h;
     main.setZoomHighlight(win.box, { start: win.start, end: win.end });
-    const inset = this.ensureSlot(1).map;
+    const slot = this.ensureSlot(1);
+    const inset = slot.map;
     main._zoomAspect = main.layout.grid.w / main.layout.grid.h;
     if (force || inset._cropKey !== layoutKey) {
-      inset.rebuildZoom(cssW, main.layout, win);
+      this.layout.applySlotBox(slot, tile.w, tile.h, this.chrome.hidden);
+      inset.rebuildZoom(tile, main.layout, win);
       inset._cropKey = layoutKey;
     }
     this.hideSlotsFrom(2);
     this.lastZoomKey = this.zoomChainKey(now);
-    const pack = this.layout.packFit(this.layout.availBox().w, this.layout.availBox().h, this.slots, this.chrome.hidden);
-    if (pack.widths.length >= 2) {
-      this.stackEl.classList.toggle('fit-row', pack.dir === 'row');
-      this.stackEl.classList.toggle('fit-col', pack.dir !== 'row');
-      this.stackEl.style.setProperty('--stack-row-gap', pack.dir === 'row' ? this.layout.rowStackGap() + 'px' : '0px');
-      this.layout.applySlotBox(this.slots[0], pack.widths[0], pack.heights[0], this.chrome.hidden);
-      this.layout.applySlotBox(this.slots[1], pack.widths[1], pack.heights[1], this.chrome.hidden);
-    } else if (main.tileW > MIN_CSS_PX && main.tileH > MIN_CSS_PX) {
-      this.layout.applySlotBox(this.slots[1], main.tileW, main.tileH, this.chrome.hidden);
-    } else {
-      inset.setDisplayWidth(main.cssW);
-    }
     requestAnimationFrame(() => this.redrawConnectors());
     this.syncZoomButtons();
   }
@@ -448,10 +414,10 @@ export class ClockApp {
     for (let t = 0; t < levels.length; t++) {
       const L = levels[t];
       uniq.push({
-        box: { x: 0, y: 0, w: L.nowW ?? L.w, h: L.nowH ?? L.h },
-        w: L.nowW ?? L.w,
-        h: L.nowH ?? L.h,
-        area: L.nowArea ?? L.area,
+        box: { x: 0, y: 0, w: L.w, h: L.h },
+        w: L.w,
+        h: L.h,
+        area: L.area,
         k: L.k,
         depth: L.depth,
         start: 0,
@@ -509,13 +475,15 @@ export class ClockApp {
   /** Disable +/− when that step does not exist. − stays on while the inset is visible. */
   private syncZoomButtons(): void {
     const main = this.slots[0] && this.slots[0].map;
-    const lad = this.listZoomLadder(this.clock.nowMs());
-    const n = lad.uniq.length;
     const on = !!(main && main.zoomRange && this.insetSlotOn());
     if (!on) {
-      this.presets.syncButtons(n < 1, true);
+      const { w, h } = this.layout.availBox();
+      const canOpen = main && this.zoomPack(main, w, h, this.layout.captionExtra(this.slots[0], this.chrome.hidden), this.clock.nowMs(), 1e15);
+      this.presets.syncButtons(!canOpen, true);
       return;
     }
+    const lad = this.listZoomLadder(this.clock.nowMs());
+    const n = lad.uniq.length;
     const idx = lad.idx < 0 ? 0 : lad.idx;
     this.presets.syncButtons(n < 1 || idx <= 0, false);
   }
@@ -537,10 +505,9 @@ export class ClockApp {
     const main = this.slots[0] && this.slots[0].map;
     if (!main || !main.layout) return;
     const now = this.clock.nowMs();
-    const lad = this.listZoomLadder(now);
     const on = !!(main.zoomRange && this.insetSlotOn());
     if (!on) {
-      if (dir >= 0 || !lad.uniq.length) return;
+      if (dir >= 0) return;
       this.zoomFollowStored = false;
       this.zoomSizeByMode[this.mode] = 1e15;
       this.zoomMsByMode[this.mode] = 0;
@@ -548,6 +515,7 @@ export class ClockApp {
       this.relayout();
       return;
     }
+    const lad = this.listZoomLadder(now);
     if (!lad.uniq.length) {
       if (dir > 0) this.hideFineInset();
       return;
@@ -579,6 +547,7 @@ export class ClockApp {
     main._zoomLock = null;
     main._zoomMinute = Math.floor(now / MS_MIN);
     this.updateZoom(now, true);
+    this.scheduleTick(0);
   }
 
   /** from ≤ today; to ≥ today. */
@@ -664,7 +633,7 @@ export class ClockApp {
         Math.abs(w - this.lastLayoutWidth) < RESIZE_EPS &&
         Math.abs(layoutH - this.lastLayoutHeight) < RESIZE_EPS;
       const visSame = Math.abs(visH - this.lastVisibleHeight) < RESIZE_EPS;
-      if (layoutSame && (visSame || this.isPinchVisualWidth())) {
+      if (layoutSame && (visSame || this.isPinchVisualWidth()) && grids.pixelRatio === (window.devicePixelRatio || 1)) {
         this.pendingResetZoom = false;
         if (visSame) requestAnimationFrame(() => this.redrawConnectors());
         return;
@@ -784,19 +753,30 @@ export class ClockApp {
     this.loop();
   }
 
-  /** Tick every cell (or cell/speedup); realign to wall so speedup stays smooth. */
+  private scheduleTick(delay: number): void {
+    clearTimeout(this.tickTimer);
+    this.tickTimer = window.setTimeout(() => this.loop(), delay);
+  }
+
+  /** Wake at the next visible cell boundary in simulated time. */
   private loop(): void {
+    // Moving between displays can change density without sending a resize event.
+    if (grids.pixelRatio !== (window.devicePixelRatio || 1) && !this.isPinchZoom()) {
+      this.forgetZoomOnResize();
+      this.relayout();
+    }
     const now = this.clock.nowMs();
     this.followLiveCalendar(now);
-    let finest = LOOP_MAX_MS;
-    for (let i = 0; i < this.slots.length; i++) {
-      if (this.slots[i].block.style.display === 'none' || !this.slots[i].map.layout) continue;
-      this.slots[i].map.tick(now);
-      finest = Math.min(finest, this.slots[i].map.layout!.grid.cellDur);
+    let nextTick = now + LOOP_MAX_MS * this.clock.speedup;
+    for (const { block, map } of this.slots) {
+      if (block.style.display === 'none' || !map.layout) continue;
+      map.tick(now);
+      const dur = map.layout.grid.cellDur;
+      const nextCell = Math.floor((now - map.start) / dur) + 1;
+      nextTick = Math.min(nextTick, map.start + nextCell * dur);
     }
     if (this.zoomChainKey(now) !== this.lastZoomKey) this.updateZoom(now);
-    const step = Math.max(LOOP_MIN_MS, Math.min(LOOP_MAX_MS, finest / this.clock.speedup));
-    const wall = Date.now();
-    setTimeout(() => this.loop(), clamp(step - (wall % step), LOOP_MIN_MS, LOOP_MAX_MS));
+    const delay = (nextTick - this.clock.nowMs()) / this.clock.speedup;
+    this.scheduleTick(clamp(Math.ceil(delay), LOOP_MIN_MS, LOOP_MAX_MS));
   }
 }

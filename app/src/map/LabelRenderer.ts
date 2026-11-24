@@ -45,7 +45,8 @@ type Item = {
 };
 
 type LabelRegion = {
-  id: number; idx: number[]; minx: number; miny: number; maxx: number; maxy: number;
+  runs: Array<{ start: number; end: number }>;
+  cells: number; minx: number; miny: number; maxx: number; maxy: number;
 };
 
 type LayerOpts = {
@@ -171,35 +172,35 @@ export class LabelRenderer {
 
     for (let r = 0; r < regions.length; r++) {
       const region = regions[r];
-      const t = cellStart[region.idx[0]] + dur * 0.5;
+      const sample = region.runs[0].start;
+      const t = cellStart[sample] + dur * 0.5;
       const text = unit.label(t);
       const bw = region.maxx - region.minx + 1;
       const bh = region.maxy - region.miny + 1;
       const full = new Uint8Array(bw * bh);
-      const past = new Uint8Array(bw * bh);
-      const future = new Uint8Array(bw * bh);
-      let nPast = 0, nFuture = 0, tMin = Infinity, tMax = -Infinity;
-      for (let k = 0; k < region.idx.length; k++) {
-        const i = region.idx[k];
-        const x = g.xs[i], y = g.ys[i];
-        const mi = (y - region.miny) * bw + (x - region.minx);
-        full[mi] = 1;
-        const t0 = cellStart[i];
-        const t1 = t0 + dur;
-        if (t0 < tMin) tMin = t0;
-        if (t1 > tMax) tMax = t1;
-        if (t1 <= now) {
-          past[mi] = 1;
-          nPast++;
-        } else if (t0 > now) {
-          future[mi] = 1;
-          nFuture++;
+      const tMax = cellStart[region.runs[region.runs.length - 1].end - 1] + dur;
+      const live = now >= cellStart[sample] && now < tMax;
+      const split = live && !timeLapse && unit.id !== 'second';
+      const past = split ? new Uint8Array(full.length) : null;
+      const future = split ? new Uint8Array(full.length) : null;
+      let nPast = 0, nFuture = 0;
+      for (const { start, end } of region.runs) {
+        for (let i = start; i < end; i++) {
+          const mi = (g.ys[i] - region.miny) * bw + g.xs[i] - region.minx;
+          full[mi] = 1;
+          if (!live) continue;
+          if (cellStart[i] + dur <= now) {
+            if (past) past[mi] = 1;
+            nPast++;
+          } else if (cellStart[i] > now) {
+            if (future) future[mi] = 1;
+            nFuture++;
+          }
         }
       }
-      const live = now >= tMin && now < tMax;
       // Both backgrounds are candidates. Separate masks keep the glyph from
       // crossing the fill front; area alone must not discard the better room.
-      const splitLive = live && !timeLapse && unit.id !== 'second' && nPast + nFuture > 0;
+      const splitLive = past && future && nPast + nFuture > 0;
       const onFilled = live ? nPast >= nFuture && nPast > 0 : tMax <= now;
       let masks: Pending['masks'] = splitLive
         ? [{ mask: past, onFilled: true }, { mask: future, onFilled: false }]
@@ -209,7 +210,6 @@ export class LabelRenderer {
           mask: eraseFrameBand(mask, bw, bh, region.minx, region.miny, zoomBox, framePad), onFilled,
         }));
       }
-      const sample = region.idx[0];
       const l1 = ids0Id(layout, sample);
       const inInner = onFilled && opts.innerUnitId === unit.id &&
         opts.innerId != null && opts.innerIds != null && opts.innerIds[sample] === opts.innerId;
@@ -219,7 +219,7 @@ export class LabelRenderer {
           ? (colorAt ? colorAt(l1) : theme.past)
           : (curId != null && l1 === curId ? theme.curFuture : theme.future);
       pending.push({
-        text, n: region.idx.length, live, onFilled,
+        text, n: region.cells, live, onFilled,
         masks, center: maskCentroid(full, bw, bh), bw, bh,
         ox: region.minx, oy: region.miny,
         color: this.placer.labelColor(theme, onFilled, live, fill, opts.alphas),
@@ -329,19 +329,25 @@ export class LabelRenderer {
     if (hit) return hit;
     const { grid, g } = layout;
     const groups = new Map<number, LabelRegion>();
-    for (let i = 0; i < grid.cells; i++) {
-      const id = ids[i];
+    for (let start = 0; start < grid.cells;) {
+      const id = ids[start];
       let rec = groups.get(id);
       if (!rec) {
-        rec = { id, idx: [], minx: g.xs[i], miny: g.ys[i], maxx: g.xs[i], maxy: g.ys[i] };
+        rec = { runs: [], cells: 0, minx: g.xs[start], miny: g.ys[start], maxx: g.xs[start], maxy: g.ys[start] };
         groups.set(id, rec);
       }
-      rec.idx.push(i);
-      const x = g.xs[i], y = g.ys[i];
-      if (x < rec.minx) rec.minx = x;
-      if (y < rec.miny) rec.miny = y;
-      if (x > rec.maxx) rec.maxx = x;
-      if (y > rec.maxy) rec.maxy = y;
+      let end = start;
+      while (end < grid.cells && ids[end] === id) {
+        const x = g.xs[end], y = g.ys[end];
+        if (x < rec.minx) rec.minx = x;
+        if (y < rec.miny) rec.miny = y;
+        if (x > rec.maxx) rec.maxx = x;
+        if (y > rec.maxy) rec.maxy = y;
+        end++;
+      }
+      rec.runs.push({ start, end });
+      rec.cells += end - start;
+      start = end;
     }
     const list = [...groups.values()];
     bag.set(key, list);

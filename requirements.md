@@ -43,7 +43,7 @@ Tokens:
 - `--connector` — diagonals from parent box to inset
 - `--bound-0` … `--bound-3` — inherited / coarsest / middle / hairline edges
 
-Numeric thresholds (grid score, zoom, labels, fit, loop) are named constants
+Numeric thresholds (zoom, labels, fit, loop) are named constants
 with the values from the original file.
 
 ## Map layers
@@ -83,23 +83,15 @@ highlight).
 
 ## Grid (`pickGrid`)
 
-Pick `w × h` and `cellDur` for the range duration and the available slot
-aspect.
-
-- Aspect clamp: `ASPECT_MIN` 0.42 … `ASPECT_MAX` 3.2
-- Soft cap `MAX_CELLS = 280000`; hard `MAX_CELLS_HARD = 1e6` if the parent
-  must stay 1s-zoomable
-- `MIN_CELLS = 16` (except tiny exact ranges)
-- Prefer a cell ≥ `MIN_CELL_PX` CSS pixels
-- Unix / epoch: `2³¹` seconds → a `2ⁿ × 2ⁿ` square; do not chase the CSS tile
-- Leftover cells stay surplus / black
-- A parent cell longer than 1s must refine to some `D` in `[1ms, 1s]`
-  (`INSET_CELL_DURS`: 0.1s, 0.25s, 0.5s, 1s)
-- Portrait: never ask for a landscape grid
-- Today with one panel keeps the natural day picture — do not two-column pack
-  it
-- Any preset with the inset dismissed uses that same one-panel fill; prefer a
-  `w×h` that tiles the range exactly (no leftover `+N`)
+All presets use the primary canvas content box in browser raster pixels.
+The Unix overview fits the largest square within its panel, including when
+the inset is open. Use the shorter measured axis for both grid dimensions.
+Measure both axes after layout with `ResizeObserverEntry.devicePixelContentBoxSize`.
+Where unavailable, round each CSS dimension multiplied by the current device
+pixel ratio. Each of the `w × h` pixels gets one equal part of the half-open
+range, with `cellDur = (end - start) / (w × h)`. This also applies when the
+inset is visible. The inset uses its own fitted dimensions to keep its cells
+readable.
 
 ## Boundary and label units
 
@@ -109,9 +101,8 @@ century (roman XXI) → year → month (English names) → day (ordinal 1st) →
 hour (`HH`) → minute (`HH:MM`) → second (`HH:MM:SS`) → ms100 → ms10 → ms1
 
 - Up to `MAX_BOUND_LEVELS` (3) local levels, coarsest on top of hairlines
-- Stroke: `--bound-1/2/3` plus hairline clamp (`HAIR_MIN` … `HAIR_MAX`)
-- The inset inherits units coarser than its local ladder as `--bound-0` /
-  `INHERIT_W`
+- Region boundaries and the live-unit outline occupy one canvas pixel. Theme
+  opacity distinguishes levels, with `--bound-0` for inherited inset boundaries.
 - A unit that is too small (typical span, region count, cells-per) is not
   drawn
 
@@ -169,17 +160,21 @@ Buttons: **D** (today), **M** (month), **Y** (year), **Unix**, **Range**, then
 - `+` / `↑` / `=` — smaller window (deeper); `−` / `↓` / `_` — larger
 - Steps are tree depths, not an arbitrary bbox. Skip a depth that only halves
   the current leaf or still covers ≳¼ of the parent (`ZOOM_PARENT_SHARE`)
-- Coarsest inset cell `D ≤ 1s` (`INSET_MAX_D`); finest `1ms` (`INSET_MIN_D`)
-- On **Today** (and when the parent `cellDur ≤ 1s`): default is one panel.
+- Prefer inset stops with `D ≤ 1s` (`INSET_MAX_D`). When the available
+  space only admits coarser cells, keep those stops usable. The finest
+  subdivision is `1ms` (`INSET_MIN_D`).
+- When the full parent canvas gives at most one second per cell, the default is one panel.
   In every preset, `−` past the coarsest step dismisses the inset
   (`ZOOM_HIDDEN`); `+` brings the coarsest window back
 - While `now` is inside the locked box, do not jump to another depth. When it
   leaves, slide to the next packed sibling with the same locked duration
   (`ZOOM_KEEP_AREA_LO` / `HI`) — no spontaneous zoom-in on a mixed 3-way split
-- The inset must not greatly out-resolve the parent or the CSS tile
-  (`ZOOM_RES_MAX`, `ZOOM_CSS_SLACK`)
-- A grid change that is not a user `+/−` keeps the window duration. A real
-  window resize forgets stored zoom (`forgetZoomOnResize`)
+- The inset plans its subdivision from its own fitted width. Aim for at least
+  3 CSS pixels per time cell before final frame clearance. Prefer crops that
+  reach one second per cell within this budget.
+- A grid change that is not a user `+/−` keeps the window duration. A window
+  resize or a change of display density replans visible zoom levels and
+  preserves a dismissed inset.
 
 ## Fit layout
 
@@ -187,10 +182,11 @@ Buttons: **D** (today), **M** (month), **Y** (year), **Unix**, **Range**, then
 - Row: shared paint height. Column: shared paint width. Prefer the packing
   with more map area. **Portrait always stacks**
 - Row gap ≥ each map’s margin to the window edge, plus the yellow frame
-- Overflow (including the highlight pad) → uniform shrink; the grid is not
-  rebuilt
+- Reserve room for captions and frames before measuring the parent canvas
 - Landscape phones (`max-height: 540px`) shrink chrome
-- Captions: `formatRange · w×h @ cellDur · +leftover`
+- Captions show `formatRange · w×h @ cellDur · +leftover`. When a time cell
+  covers several pixels, the caption includes the canvas dimensions in px
+  before the time grid.
 
 ## Chrome (F-mode)
 
