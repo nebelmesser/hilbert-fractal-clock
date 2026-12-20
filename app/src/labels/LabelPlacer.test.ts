@@ -57,7 +57,9 @@ describe('LabelPlacer', () => {
 
   it('keeps the text and its padding away from the actual frame stroke', () => {
     const p = new LabelPlacer();
-    const mask = eraseFrameBand(new Uint8Array(16 * 10).fill(1), 16, 10, 0, 0, { x: 0, y: 0, w: 16, h: 10 }, 2);
+    const xs = Array.from({ length: 17 }, (_, i) => i);
+    const ys = Array.from({ length: 11 }, (_, i) => i);
+    const mask = eraseFrameBand(new Uint8Array(16 * 10).fill(1), xs, ys, { x: 0, y: 0, w: 16, h: 10 }, 2);
     const geometry = p.geometry(mask, 16, 10);
     const box = p.placeGlyph(geometry, wideGlyph, p.maxFont(geometry, wideGlyph, 1, 1), 1, 1)!;
     expect(box.x).toBeGreaterThanOrEqual(2);

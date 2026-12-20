@@ -2,7 +2,11 @@ import {
   LABEL_ECHO_ALPHA, LABEL_ECHO_EMPTY_ALPHA, LABEL_ECHO_LIVE_ALPHA,
   LABEL_FALLBACK_PX, LABEL_FONT, LABEL_FONT_STACK, LABEL_LIVE_MS, LABEL_MAX_PX, LABEL_TINY_FRAC,
 } from '../constants';
-import { LabelPlacer, eraseFrameBand, maskCentroid, pickSharedLabelFont, zoomFramePadCells, type GlyphMetrics, type LabelGeometry } from '../labels/LabelPlacer';
+import {
+  LabelPlacer, eraseFrameBand, pickSharedLabelFont, zoomFramePadCells,
+  type GlyphMetrics, type LabelGeometry,
+} from '../labels/LabelPlacer';
+import { forEachRoom, regionMask, unitRegions, type FillSplit, type UnitRegion } from './unitRegions';
 import { monthAbbrev } from '../time/format';
 import { innerCurId, pastColorAt, rampCurId, resolveInner, resolveRamp } from '../theme/pastRamp';
 import type { CellBox, MapLayout, ThemeColors, TimeUnit } from '../types';
@@ -19,21 +23,6 @@ export type LiveLabelCache = {
 
 export type PinnedPlaces = Map<string, LabelGeometry>;
 
-type Pending = {
-  text: string;
-  n: number;
-  live: boolean;
-  onFilled: boolean;
-  masks: Array<{ mask: Uint8Array; onFilled: boolean }>;
-  center: { x: number; y: number };
-  bw: number;
-  bh: number;
-  ox: number;
-  oy: number;
-  color: string;
-  liveColors?: { filled: string; empty: string };
-};
-
 type Item = {
   n: number;
   color: string;
@@ -42,11 +31,6 @@ type Item = {
   variants: Array<{ text: string; glyph: GlyphMetrics; maxFont: number }>;
   ox: number;
   oy: number;
-};
-
-type LabelRegion = {
-  runs: Array<{ start: number; end: number }>;
-  cells: number; minx: number; miny: number; maxx: number; maxy: number;
 };
 
 type LayerOpts = {
@@ -64,8 +48,6 @@ type LayerOpts = {
 
 /** Fit the shared text scale, then maximize each label's clearance from its boundaries. */
 export class LabelRenderer {
-  private regions = new WeakMap<MapLayout, Map<string, LabelRegion[]>>();
-
   /** Bind the geometry solver used for mask → measured text. */
   constructor(private placer: LabelPlacer) {}
 
@@ -162,54 +144,54 @@ export class LabelRenderer {
     colorAt: ((id: number) => number) | null,
     opts: LayerOpts,
   ): { liveLabel: LiveLabelCache | null; labelPlaces: PinnedPlaces | null } {
-    const { grid, g, cellStart } = layout;
-    const regions = this.collectRegions(layout, ids, opts.keyPrefix + unit.id);
-    if (!regions.length) return { liveLabel: opts.liveLabel, labelPlaces: opts.labelPlaces };
+    const { grid, cellStart } = layout;
+    const regions = unitRegions(layout, ids);
+    if (!regions.size) return { liveLabel: opts.liveLabel, labelPlaces: opts.labelPlaces };
     const dur = grid.cellDur;
     const zoomBox = opts.zoomBox;
     const framePad = zoomBox ? zoomFramePadCells(cw, ch) : 0;
-    const pending: Pending[] = [];
-
-    for (let r = 0; r < regions.length; r++) {
-      const region = regions[r];
+    const isMonth = unit.id === 'month';
+    const liveSlot = Math.floor(now / LABEL_LIVE_MS);
+    const zoomKey = zoomBox ? zoomBox.x + ',' + zoomBox.y + ',' + zoomBox.w + 'x' + zoomBox.h + ':' + framePad : '';
+    const front = this.fillSplit(cellStart, dur, now);
+    const items: Item[] = [];
+    let nextLive = opts.liveLabel;
+    let nextPlaces = opts.labelPlaces;
+    for (const region of regions.values()) {
       const sample = region.runs[0].start;
-      const t = cellStart[sample] + dur * 0.5;
-      const text = unit.label(t);
-      const bw = region.maxx - region.minx + 1;
-      const bh = region.maxy - region.miny + 1;
-      const full = new Uint8Array(bw * bh);
+      const text = unit.label(cellStart[sample] + dur * 0.5);
       const tMax = cellStart[region.runs[region.runs.length - 1].end - 1] + dur;
       const live = now >= cellStart[sample] && now < tMax;
-      const split = live && !timeLapse && unit.id !== 'second';
-      const past = split ? new Uint8Array(full.length) : null;
-      const future = split ? new Uint8Array(full.length) : null;
-      let nPast = 0, nFuture = 0;
-      for (const { start, end } of region.runs) {
-        for (let i = start; i < end; i++) {
-          const mi = (g.ys[i] - region.miny) * bw + g.xs[i] - region.minx;
-          full[mi] = 1;
-          if (!live) continue;
-          if (cellStart[i] + dur <= now) {
-            if (past) past[mi] = 1;
-            nPast++;
-          } else if (cellStart[i] > now) {
-            if (future) future[mi] = 1;
-            nFuture++;
-          }
+      if (opts.hideLiveHour && live) continue;
+      const { minx: ox, miny: oy } = region;
+      const placeKey = opts.keyPrefix + ox + ':' + oy + ':' + text + ':' + zoomKey;
+      const pinned = timeLapse || !live;
+      let geometry = pinned ? nextPlaces?.get(placeKey) : undefined;
+      let onFilled = tMax <= now;
+      let split: FillSplit | null = null;
+      if (live) {
+        let past = 0, future = 0;
+        for (const { start, end } of region.runs) {
+          past += Math.max(0, Math.min(end, front.pastEnd) - start);
+          future += Math.max(0, end - Math.max(start, front.futureStart));
+        }
+        onFilled = past >= future && past > 0;
+        if (!timeLapse && unit.id !== 'second' && past + future > 0) split = front;
+        const cached = opts.liveLabel;
+        if (!pinned && cached && cached.slot === liveSlot && cached.text === text &&
+            cached.ox === ox && cached.oy === oy && cached.onFilled === onFilled && cached.zoomKey === zoomKey) {
+          geometry = cached.geometry;
         }
       }
-      // Both backgrounds are candidates. Separate masks keep the glyph from
-      // crossing the fill front; area alone must not discard the better room.
-      const splitLive = past && future && nPast + nFuture > 0;
-      const onFilled = live ? nPast >= nFuture && nPast > 0 : tMax <= now;
-      let masks: Pending['masks'] = splitLive
-        ? [{ mask: past, onFilled: true }, { mask: future, onFilled: false }]
-        : [{ mask: full, onFilled }];
-      if (zoomBox) {
-        masks = masks.map(({ mask, onFilled }) => ({
-          mask: eraseFrameBand(mask, bw, bh, region.minx, region.miny, zoomBox, framePad), onFilled,
-        }));
+      if (!geometry) {
+        geometry = this.regionGeometry(layout, region, ids, split, onFilled, zoomBox, framePad);
+        if (pinned) {
+          if (!nextPlaces) nextPlaces = new Map();
+          nextPlaces.set(placeKey, geometry);
+        }
       }
+      if (!pinned) nextLive = { slot: liveSlot, text, geometry, ox, oy, onFilled, zoomKey };
+
       const l1 = ids0Id(layout, sample);
       const inInner = onFilled && opts.innerUnitId === unit.id &&
         opts.innerId != null && opts.innerIds != null && opts.innerIds[sample] === opts.innerId;
@@ -218,53 +200,17 @@ export class LabelRenderer {
         : onFilled
           ? (colorAt ? colorAt(l1) : theme.past)
           : (curId != null && l1 === curId ? theme.curFuture : theme.future);
-      pending.push({
-        text, n: region.cells, live, onFilled,
-        masks, center: maskCentroid(full, bw, bh), bw, bh,
-        ox: region.minx, oy: region.miny,
-        color: this.placer.labelColor(theme, onFilled, live, fill, opts.alphas),
-        liveColors: splitLive ? {
-          filled: this.placer.labelColor(theme, true, true, fill, opts.alphas),
-          empty: this.placer.labelColor(theme, false, true, fill, opts.alphas),
-        } : undefined,
+      const color = this.placer.labelColor(theme, onFilled, live, fill, opts.alphas);
+      const liveColors = split ? {
+        filled: this.placer.labelColor(theme, true, true, fill, opts.alphas),
+        empty: this.placer.labelColor(theme, false, true, fill, opts.alphas),
+      } : undefined;
+      const texts = isMonth ? [text, monthAbbrev(text)] : [text];
+      const variants = texts.map((variant) => {
+        const glyph = this.placer.measureGlyph(ctx, variant);
+        return { text: variant, glyph, maxFont: this.placer.maxFont(geometry, glyph, cw, ch) };
       });
-    }
-
-    const isMonth = unit.id === 'month';
-    const liveSlot = Math.floor(now / LABEL_LIVE_MS);
-    const zoomKey = zoomBox ? zoomBox.x + ',' + zoomBox.y + ',' + zoomBox.w + 'x' + zoomBox.h + ':' + framePad : '';
-    const items: Item[] = [];
-    let nextLive = opts.liveLabel;
-    let nextPlaces = opts.labelPlaces;
-    for (let r = 0; r < pending.length; r++) {
-      const p = pending[r];
-      if (opts.hideLiveHour && p.live) continue;
-      const placeKey = opts.keyPrefix + p.ox + ':' + p.oy + ':' + p.text + ':' + zoomKey;
-      let geometry = (timeLapse || !p.live) ? nextPlaces?.get(placeKey) : undefined;
-      const cached = nextLive;
-      if (!geometry && !timeLapse && p.live && cached && cached.slot === liveSlot && cached.text === p.text &&
-          cached.ox === p.ox && cached.oy === p.oy &&
-          cached.onFilled === p.onFilled && cached.zoomKey === zoomKey) {
-        geometry = cached.geometry;
-      }
-      if (!geometry) {
-        geometry = { cx: p.center.x, cy: p.center.y, rooms: p.masks.flatMap(({ mask, onFilled }) =>
-          this.placer.geometry(mask, p.bw, p.bh).rooms.map((room) => ({ ...room, onFilled })),
-        ) };
-      }
-      if (!timeLapse && p.live) {
-        nextLive = { slot: liveSlot, text: p.text, geometry, ox: p.ox, oy: p.oy, onFilled: p.onFilled, zoomKey };
-      }
-      if (timeLapse || !p.live) {
-        if (!nextPlaces) nextPlaces = new Map();
-        nextPlaces.set(placeKey, geometry);
-      }
-      const texts = isMonth ? [p.text, monthAbbrev(p.text)] : [p.text];
-      const variants = texts.map((text) => {
-        const glyph = this.placer.measureGlyph(ctx, text);
-        return { text, glyph, maxFont: this.placer.maxFont(geometry, glyph, cw, ch) };
-      });
-      items.push({ n: p.n, color: p.color, liveColors: p.liveColors, geometry, variants, ox: p.ox, oy: p.oy });
+      items.push({ n: region.cells, color, liveColors, geometry, variants, ox, oy });
     }
 
     const scored = items.map((it, i) => ({ i, area: it.n, px: Math.max(...it.variants.map((v) => v.maxFont)) }));
@@ -318,40 +264,35 @@ export class LabelRenderer {
     return { liveLabel: timeLapse ? opts.liveLabel : nextLive, labelPlaces: nextPlaces };
   }
 
-  /** Cells grouped by unit id, with a bounding box. Cached — the groups do not move. */
-  private collectRegions(layout: MapLayout, ids: Int32Array, key: string): LabelRegion[] {
-    let bag = this.regions.get(layout);
-    if (!bag) {
-      bag = new Map();
-      this.regions.set(layout, bag);
+  /** Keep the current cell out of both label backgrounds, including at a fractional boundary. */
+  private fillSplit(times: Float64Array, dur: number, now: number): FillSplit {
+    let lo = 0, hi = times.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (times[mid] + dur <= now) lo = mid + 1;
+      else hi = mid;
     }
-    const hit = bag.get(key);
-    if (hit) return hit;
-    const { grid, g } = layout;
-    const groups = new Map<number, LabelRegion>();
-    for (let start = 0; start < grid.cells;) {
-      const id = ids[start];
-      let rec = groups.get(id);
-      if (!rec) {
-        rec = { runs: [], cells: 0, minx: g.xs[start], miny: g.ys[start], maxx: g.xs[start], maxy: g.ys[start] };
-        groups.set(id, rec);
-      }
-      let end = start;
-      while (end < grid.cells && ids[end] === id) {
-        const x = g.xs[end], y = g.ys[end];
-        if (x < rec.minx) rec.minx = x;
-        if (y < rec.miny) rec.miny = y;
-        if (x > rec.maxx) rec.maxx = x;
-        if (y > rec.maxy) rec.maxy = y;
-        end++;
-      }
-      rec.runs.push({ start, end });
-      rec.cells += end - start;
-      start = end;
-    }
-    const list = [...groups.values()];
-    bag.set(key, list);
-    return list;
+    const pastEnd = lo;
+    while (lo < times.length && times[lo] <= now) lo++;
+    return { pastEnd, futureStart: lo };
+  }
+
+  private regionGeometry(
+    layout: MapLayout, region: UnitRegion, ids: Int32Array, split: FillSplit | null,
+    onFilled: boolean, zoomBox: CellBox | null, framePad: number,
+  ): LabelGeometry {
+    const { minx, miny } = region;
+    const { xs, ys, mask, future, cx, cy } = regionMask(layout, region, ids, split, zoomBox, framePad);
+    const rooms: LabelGeometry['rooms'] = [];
+    const collect = (cells: Uint8Array, filled: boolean) => {
+      const allowed = zoomBox ? eraseFrameBand(cells, xs, ys, zoomBox, framePad) : cells;
+      forEachRoom(allowed, xs, ys, (x, y, w, h) => {
+        rooms.push({ x: x - minx, y: y - miny, w, h, area: w * h, onFilled: filled });
+      });
+    };
+    collect(mask, split ? true : onFilled);
+    if (future) collect(future, false);
+    return { cx, cy, rooms };
   }
 }
 

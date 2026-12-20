@@ -57,7 +57,13 @@ export class TimeMap {
   _zoomLock: ZoomLock | null = null;
   _zoomMinute: number | undefined;
   _zoomAspect = 1;
-  _lastKey = '';
+  private lastTick: {
+    now: number;
+    cell: number;
+    curId: number | null;
+    localCurId: number | null;
+    innerId: number | null;
+  } | null = null;
   _lastLabelKey = '';
   _lastOverlayMin: number | null = null;
   _liveLabel: LiveLabelCache | null = null;
@@ -69,7 +75,6 @@ export class TimeMap {
   cssW = 0;
   cssH = 0;
   private paintPending = false;
-  private lastCellIndex = 0;
   private pixelObserver?: ResizeObserver;
   hlPad = HL_PAD_PX;
 
@@ -110,7 +115,7 @@ export class TimeMap {
     this.start = start;
     this.end = end;
     this.layout = null;
-    this._lastKey = '';
+    this.lastTick = null;
     this._lastLabelKey = '';
     this._liveLabel = null;
     this._echoLive = null;
@@ -164,7 +169,7 @@ export class TimeMap {
     const labelLevel = pickLabelLevelIndex(levels, this.start, this.end);
     this.layout = { grid, g, levels, levelIds, labelLevel, cssWidth, cssHeight, cellStart };
     this._cropKey = '';
-    this._lastKey = '';
+    this.lastTick = null;
     this._lastLabelKey = '';
     this._liveLabel = null;
     this._echoLive = null;
@@ -231,7 +236,7 @@ export class TimeMap {
       ? { unit: parentInner, ids: fillUnitIds(parentInner, cellDur, grid.cells, cellStart) }
       : undefined;
     this.layout = { grid, g, levels, levelIds, labelLevel, cssWidth, cssHeight, cellStart, inherit, ramp, echo, inner };
-    this._lastKey = '';
+    this.lastTick = null;
     this._lastLabelKey = '';
     this._liveLabel = null;
     this._echoLive = null;
@@ -443,34 +448,45 @@ export class TimeMap {
     const localCurId = levels[0] && now >= this.start && now < this.end
       ? levels[0].index(now) : null;
     const curId = rampCurId(this.layout, now, this.start, this.end);
-    const nestId = innerCurId(this.layout, now);
-    const unitKey = localCurId + ':' + nestId;
+    const innerId = innerCurId(this.layout, now);
     const overlayMin = this.host.clock.overlay && levels[0]?.id === 'hour'
       ? Math.floor(now / MS_MIN) : null;
-    const key = nowKey + ':' + curId + ':' + unitKey;
-    if (!force && key === this._lastKey && overlayMin === this._lastOverlayMin) return;
-    const unitChanged = !this._lastKey.endsWith(':' + unitKey);
-    // For a continuous parent only the cells crossed by the clock change
-    // between unit boundaries. Include neighbours for fractional timestamps.
-    const sameColors = this._lastKey.endsWith(':' + curId + ':' + unitKey);
-    const changed = !force && sameColors && !this.layout.inherit && nowKey >= 0 && nowKey < grid.cells
-      ? { start: Math.max(0, Math.min(this.lastCellIndex, nowKey) - 1),
-          end: Math.min(grid.cells, Math.max(this.lastCellIndex, nowKey) + 2) }
-      : undefined;
-    this.lastCellIndex = nowKey;
-    this._lastKey = key;
+    const prev = this.lastTick;
+    const outlineChanged = !prev || prev.localCurId !== localCurId;
+    if (!force && prev && prev.cell === nowKey && prev.curId === curId && !outlineChanged &&
+        prev.innerId === innerId && overlayMin === this._lastOverlayMin) return;
+
+    let changed;
+    if (!force && prev && !this.layout.inherit && prev.cell >= 0 && prev.cell < grid.cells &&
+        nowKey >= 0 && nowKey < grid.cells) {
+      // The ramp only changes with its outer unit. On a minute rollover the
+      // elapsed part of the old minute must also lose its inner highlight.
+      let first = Math.min(prev.cell, nowKey);
+      const inner = levels[1];
+      if (inner && prev.innerId !== innerId) {
+        const earliest = Math.min(inner.start(prev.now), inner.start(now));
+        first = Math.min(first, Math.floor((earliest - this.start) / grid.cellDur));
+      }
+      // Include neighbours for cells straddling a fractional timestamp.
+      changed = {
+        start: Math.max(0, first - 1),
+        end: Math.min(grid.cells, Math.max(prev.cell, nowKey) + 2),
+        previousCurId: prev.curId,
+      };
+    }
+    this.lastTick = { now, cell: nowKey, curId, localCurId, innerId };
     const dirty = this.host.fill.paint(this.ctxBase, this.layout, now, this.host.theme.colors, curId, changed);
     this.host.bounds.paint(this.ctxBounds, this.layout, this.host.theme.colors, now, curId, dirty);
     const labelUnit = levels[labelLevel || 0];
     const z = this.zoomBox;
     const zkey = z ? z.x + ',' + z.y + ',' + z.w + 'x' + z.h : '';
     const liveSlot = this.host.clock.timeLapse ? 0 : Math.floor(now / LABEL_LIVE_MS);
-    const labelKey = curId + ':' + unitKey + ':' + (labelUnit ? labelUnit.index(now) : '') + ':' + zkey + ':' + liveSlot;
+    const labelKey = curId + ':' + localCurId + ':' + innerId + ':' + (labelUnit ? labelUnit.index(now) : '') + ':' + zkey + ':' + liveSlot;
     if (force || labelKey !== this._lastLabelKey) {
       this._renderLabels(now);
       this._lastLabelKey = labelKey;
     }
-    if (force || unitChanged || overlayMin !== this._lastOverlayMin) {
+    if (force || outlineChanged || overlayMin !== this._lastOverlayMin) {
       this._lastOverlayMin = overlayMin;
       this._renderOverlay(now, localCurId);
     }

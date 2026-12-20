@@ -46,6 +46,22 @@ function octoberLayout(w: number, h: number, cellDur: number): MapLayout {
 }
 
 describe('LabelRenderer', () => {
+  it('matches cell-by-cell placement across the live fill and zoom frame', () => {
+    const layout = octoberLayout(668, 1004, 4000);
+    const frame = { x: 507, y: 501, w: 154, h: 125 };
+    const render = (map: MapLayout, now: number) => {
+      const { ctx, drawn } = recordingContext();
+      new LabelRenderer(new LabelPlacer()).paint(ctx, map, 668, 1004, now,
+        new Theme().colors, false, null, null, frame);
+      return drawn;
+    };
+    for (const hour of [0, 11, 18]) {
+      const now = new Date(2026, 9, 23, hour, 24, 1).getTime();
+      // Insets use the dense mask because their path is refined independently.
+      expect(render(layout, now)).toEqual(render({ ...layout, inherit: [] }, now));
+    }
+  });
+
   it('labels a live unit represented by only its current cell', () => {
     const start = new Date(2026, 9, 23, 12).getTime();
     const minute = UNITS.find((unit) => unit.id === 'minute')!;

@@ -1,5 +1,6 @@
 import { ZOOM_FRAME_OUTSET, ZOOM_FRAME_W } from '../constants';
 import type { CellBox, MapLayout, ThemeColors } from '../types';
+import { regionMask, unitRegions } from './unitRegions';
 
 /** Live-unit outline and the yellow zoom frame outside the cells. */
 export class HighlightRenderer {
@@ -16,13 +17,14 @@ export class HighlightRenderer {
     insetFrame: boolean,
   ): void {
     ctx.clearRect(-hlPad, -hlPad, cssW + hlPad * 2, cssH + hlPad * 2);
-    const { grid, g, levelIds } = layout;
+    const { grid, levelIds } = layout;
     const cw = cssW / grid.w;
     const ch = cssH / grid.h;
-    const at = g.at;
-    if (curId != null && levelIds[0]) {
-      const ids = levelIds[0];
-      const inside = (j: number) => j >= 0 && j < grid.cells && ids[j] === curId;
+    const ids = levelIds[0];
+    const current = curId != null && ids ? unitRegions(layout, ids).get(curId) : null;
+    if (current) {
+      const { xs, ys, mask } = regionMask(layout, current, ids);
+      const cols = xs.length - 1;
       const { a, d, e, f } = ctx.getTransform();
       const pixelW = Math.round(cssW * a) / grid.w;
       const pixelH = Math.round(cssH * d) / grid.h;
@@ -30,24 +32,16 @@ export class HighlightRenderer {
       ctx.setTransform(1, 0, 0, 1, e, f);
       ctx.fillStyle = theme.currentOutline;
       ctx.beginPath();
-      for (let i = 0; i < grid.cells; i++) {
-        if (ids[i] !== curId) continue;
-        const x = g.xs[i], y = g.ys[i];
-        const x0 = Math.round(x * pixelW), x1 = Math.round((x + 1) * pixelW);
-        const y0 = Math.round(y * pixelH), y1 = Math.round((y + 1) * pixelH);
+      for (let i = 0; i < mask.length; i++) {
+        if (!mask[i]) continue;
+        const x = i % cols, y = Math.floor(i / cols);
+        const x0 = Math.round(xs[x] * pixelW), x1 = Math.round(xs[x + 1] * pixelW);
+        const y0 = Math.round(ys[y] * pixelH), y1 = Math.round(ys[y + 1] * pixelH);
         // Use the same side of each shared edge as the boundaries layer.
-        if (x === 0 || !inside(at[y * grid.w + x - 1])) {
-          ctx.rect(Math.max(0, x0 - 1), y0, 1, y1 - y0);
-        }
-        if (x === grid.w - 1 || !inside(at[y * grid.w + x + 1])) {
-          ctx.rect(x1 - 1, y0, 1, y1 - y0);
-        }
-        if (y === 0 || !inside(at[(y - 1) * grid.w + x])) {
-          ctx.rect(x0, Math.max(0, y0 - 1), x1 - x0, 1);
-        }
-        if (y === grid.h - 1 || !inside(at[(y + 1) * grid.w + x])) {
-          ctx.rect(x0, y1 - 1, x1 - x0, 1);
-        }
+        if (x === 0 || !mask[i - 1]) ctx.rect(Math.max(0, x0 - 1), y0, 1, y1 - y0);
+        if (x === cols - 1 || !mask[i + 1]) ctx.rect(x1 - 1, y0, 1, y1 - y0);
+        if (!mask[i - cols]) ctx.rect(x0, Math.max(0, y0 - 1), x1 - x0, 1);
+        if (!mask[i + cols]) ctx.rect(x0, y1 - 1, x1 - x0, 1);
       }
       ctx.fill();
       ctx.restore();

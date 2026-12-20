@@ -139,10 +139,10 @@ export class HilbertCurve {
     }
   }
 
-  /** Walk every Gilbert split; optional nowIdx prune; stopArea skips children. */
+  /** Walk Gilbert splits. A visitor can return false to skip a whole partition. */
   walkPartitions(
     width: number, height: number,
-    visit: (box: CellBox, iStart: number, iEnd: number, area: number) => void,
+    visit: (box: CellBox, iStart: number, iEnd: number, area: number) => void | false,
     nowIdx: number | null, stopArea: number | null,
   ): void {
     const walk = (x: number, y: number, ax: number, ay: number, bx: number, by: number, iStart: number) => {
@@ -152,7 +152,7 @@ export class HilbertCurve {
       const iEnd = iStart + area;
       if (nowIdx != null && (nowIdx < iStart || nowIdx >= iEnd)) return;
       const box = this.cellRect(x, y, ax, ay, bx, by);
-      visit(box, iStart, iEnd, area);
+      if (visit(box, iStart, iEnd, area) === false) return;
       if (h === 1 || w === 1) return;
       if (stopArea != null && area <= stopArea) return;
       this.gilbertSplitWalk(x, y, ax, ay, bx, by, iStart, 0, w, h, (nx, ny, nax, nay, nbx, nby, ni) => {
@@ -160,6 +160,29 @@ export class HilbertCurve {
       });
     };
     walk(0, 0, width, 0, 0, height, 0);
+  }
+
+  /** Cover [from, to) by disjoint whole partitions, clipping the two end strips. */
+  forEachRangeBox(
+    grid: HilbertGrid, width: number, height: number, from: number, to: number,
+    visit: (box: CellBox) => void,
+  ): void {
+    if (from >= to) return;
+    this.walkPartitions(width, height, (box, start, end) => {
+      if (end <= from || start >= to) return false;
+      if (from <= start && end <= to) {
+        visit(box);
+        return false;
+      }
+      if (box.w > 1 && box.h > 1) return;
+      const first = Math.max(start, from), last = Math.min(end, to) - 1;
+      const x0 = grid.xs[first], x1 = grid.xs[last];
+      const y0 = grid.ys[first], y1 = grid.ys[last];
+      visit({
+        x: Math.min(x0, x1), y: Math.min(y0, y1),
+        w: Math.abs(x1 - x0) + 1, h: Math.abs(y1 - y0) + 1,
+      });
+    }, null, null);
   }
 
   /** Packed leaves at one partition depth; nowIdx prunes branches that miss now. */

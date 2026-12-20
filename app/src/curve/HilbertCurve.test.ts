@@ -73,4 +73,21 @@ describe('HilbertCurve', () => {
     expect(leaf!.i1).toBeGreaterThan(40);
     expect(leaf!.box.w * leaf!.box.h).toBe(leaf!.area);
   });
+
+  it.each([[64, 64], [137, 71], [41, 98], [1, 15], [17, 1]])(
+    'covers a time interval exactly once with disjoint boxes on %i×%i', (w, h) => {
+      const curve = new HilbertCurve();
+      const g = curve.build(w, h);
+      const mid = Math.floor(g.n / 2);
+      for (const [from, to] of [[0, mid], [mid, mid], [mid, mid + 1], [3, g.n - 2], [mid, g.n]]) {
+        const visits = new Uint8Array(g.n);
+        curve.forEachRangeBox(g, w, h, from, to, (box) => {
+          for (let y = box.y; y < box.y + box.h; y++) {
+            for (let x = box.x; x < box.x + box.w; x++) visits[g.at[y * w + x]]++;
+          }
+        });
+        expect(visits).toEqual(new Uint8Array(g.n).fill(1, from, to));
+      }
+    },
+  );
 });

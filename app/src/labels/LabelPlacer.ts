@@ -68,14 +68,15 @@ export function cellInFrameBand(x: number, y: number, box: CellBox, pad: number)
 
 /** Drop the frame band from a region mask; return `mask` if that would empty it. */
 export function eraseFrameBand(
-  mask: Uint8Array, bw: number, bh: number, ox: number, oy: number, box: CellBox, pad: number,
+  mask: Uint8Array, xs: number[], ys: number[], box: CellBox, pad: number,
 ): Uint8Array {
+  const bw = xs.length - 1;
   const out = new Uint8Array(mask);
   let kept = 0;
   for (let i = 0; i < out.length; i++) {
     if (!out[i]) continue;
-    const x = ox + (i % bw);
-    const y = oy + ((i / bw) | 0);
+    const x = xs[i % bw];
+    const y = ys[Math.floor(i / bw)];
     if (cellInFrameBand(x, y, box, pad)) out[i] = 0;
     else kept++;
   }

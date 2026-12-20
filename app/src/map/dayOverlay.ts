@@ -1,8 +1,9 @@
 import { LABEL_FILL, LABEL_FONT, LABEL_FONT_STACK } from '../constants';
-import { forEachHistRect, labels, landscapeRoom } from '../labels/LabelPlacer';
+import { labels, landscapeRoom } from '../labels/LabelPlacer';
 import { pad2 } from '../math';
 import type { OverlayMode } from '../time/ClockTime';
 import type { MapLayout, ThemeColors } from '../types';
+import { forEachRoom, regionMask, unitRegions } from './unitRegions';
 
 /** `HH:mm` in local time. */
 export function formatDayClock(now: number): string {
@@ -83,7 +84,7 @@ export function paintDayClock(
   curId: number | null,
   mode: OverlayMode | null,
 ): void {
-  const { grid, g, levels, levelIds } = layout;
+  const { grid, levels, levelIds } = layout;
   if (!mode || levels[0]?.id !== 'hour') return;
   const text = formatDayClock(now);
   if (mode === 'top') {
@@ -92,27 +93,11 @@ export function paintDayClock(
   }
   if (curId == null || !levelIds[0]) return;
   const ids = levelIds[0];
-  let minx = grid.w, miny = grid.h, maxx = -1, maxy = -1;
-  const idx: number[] = [];
-  for (let i = 0; i < grid.cells; i++) {
-    if (ids[i] !== curId) continue;
-    idx.push(i);
-    const x = g.xs[i], y = g.ys[i];
-    if (x < minx) minx = x;
-    if (y < miny) miny = y;
-    if (x > maxx) maxx = x;
-    if (y > maxy) maxy = y;
-  }
-  if (!idx.length || maxx < minx) return;
-  const bw = maxx - minx + 1;
-  const bh = maxy - miny + 1;
-  const mask = new Uint8Array(bw * bh);
-  for (let k = 0; k < idx.length; k++) {
-    const i = idx[k];
-    mask[(g.ys[i] - miny) * bw + (g.xs[i] - minx)] = 1;
-  }
+  const current = unitRegions(layout, ids).get(curId);
+  if (!current) return;
+  const { mask, xs, ys } = regionMask(layout, current, ids);
   let best = { x: 0, y: 0, w: 0, h: 0, area: 0 };
-  forEachHistRect(mask, bw, bh, (x, y, w, h) => {
+  forEachRoom(mask, xs, ys, (x, y, w, h) => {
     const room = landscapeRoom(x, y, w, h);
     if (room.area > best.area) best = room;
   });
@@ -121,7 +106,7 @@ export function paintDayClock(
   const ch = cssH / grid.h;
   fillClock(
     ctx, text,
-    (minx + best.x + best.w / 2) * cw, (miny + best.y + best.h / 2) * ch,
+    (best.x + best.w / 2) * cw, (best.y + best.h / 2) * ch,
     best.w * cw, best.h * ch, theme.overlay, LABEL_FILL, undefined, theme.overlayMaxPx,
   );
 }
